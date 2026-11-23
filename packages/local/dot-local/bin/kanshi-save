@@ -1,0 +1,71 @@
+#!/bin/sh
+# kanshi-save [name]
+# Save the current output layout (e.g. after arranging with wdisplays) as a
+# kanshi profile. A profile with the same name is replaced; the new one goes
+# to the top of the config so it wins over older profiles for the same set.
+# Without a name, it is derived from the connected external monitors.
+
+set -eu
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/kanshi/config"
+# write through the stow symlink, not over it
+[ -L "$config" ] && config=$(readlink -f "$config")
+
+msg() {
+	echo "$1"
+	command -v notify-send >/dev/null 2>&1 && notify-send "kanshi-save" "$1" || true
+}
+
+json=$(wlr-randr --json) || { msg "wlr-randr failed"; exit 1; }
+
+# kanshi identifies outputs by connector name or "make model serial";
+# internal panels by connector name (like the existing profiles do).
+outputs=$(printf '%s' "$json" | jq -r '
+	def ident:
+		if (.name | test("^(eDP|LVDS|DSI)")) then .name
+		else "\(.make) \(.model) \(.serial // "Unknown")" end;
+	def num: tostring | sub("\\.?0+$"; "");
+	.[] |
+	if .enabled then
+		(.modes[] | select(.current)) as $m |
+		"\toutput \"\(ident)\" enable mode \($m.width)x\($m.height)@\($m.refresh * 1000 | round / 1000 | tostring | if test("\\.") then . else . + ".000" end)Hz"
+		+ " position \(.position.x),\(.position.y) scale \(.scale | num)"
+		+ (if .transform != "normal" then " transform \(.transform)" else "" end)
+		+ (if .adaptive_sync then " adaptive_sync on" else "" end)
+	else
+		"\toutput \"\(ident)\" disable"
+	end')
+
+name=${1:-}
+if [ -z "$name" ]; then
+	name=$(printf '%s' "$json" | jq -r '
+		[.[] | select(.name | test("^(eDP|LVDS|DSI)") | not) | .model]
+		| map(ascii_downcase | gsub("[^a-z0-9]+"; "-") | gsub("^-|-$"; ""))
+		| if length == 0 then "laptop" else join("_") end')
+fi
+
+case $name in
+	*[!A-Za-z0-9_-]*) msg "invalid profile name: $name"; exit 1 ;;
+esac
+
+tmp=$(mktemp)
+trap 'command rm -f "$tmp"' EXIT
+
+new=$(printf 'profile %s {\n%s\n}\n' "$name" "$outputs")
+[ -f "$config" ] || : >"$config"
+# insert the new profile before the first profile (keeping a header comment
+# on top) and drop an existing profile of the same name plus its blank line
+awk -v n="$name" -v new="$new" '
+	skip == 2 { skip = 0; if ($0 == "") next }
+	$0 ~ "^profile[ \t]+" n "[ \t]*\\{" { skip = 1 }
+	skip == 1 { if ($0 ~ /^}/) skip = 2; next }
+	!done && /^profile[ \t]/ { print new "\n"; done = 1 }
+	{ print }
+	END { if (!done) { if (NR) print ""; print new } }' "$config" >"$tmp"
+
+mkdir -p "$(dirname "$config")"
+cat "$tmp" >"$config"
+
+pkill -HUP -x kanshi || true
+msg "saved profile '$name'"
+printf 'profile %s {\n%s\n}\n' "$name" "$outputs"
