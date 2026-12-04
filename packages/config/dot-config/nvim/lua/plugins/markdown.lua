@@ -43,13 +43,10 @@ local function realign()
   end
 end
 
-local function next_cell()
-  realign()
-  local lnum, col = unpack(vim.api.nvim_win_get_cursor(0))
-  if goto_cell_after(lnum, col + 1) then
-    return
-  end
-  -- end of row: first cell of the next content row, or a fresh row
+-- Line number of the next content row below `lnum` (skipping the |---|
+-- separator). Appends an empty row when there is none, and a separator
+-- too when `lnum` is the header of a new table.
+local function row_below(lnum)
   local next_l = lnum + 1
   if is_table_line(next_l) and is_separator_line(next_l) then
     next_l = next_l + 1
@@ -58,12 +55,46 @@ local function next_cell()
     local row = vim.fn.getline(lnum)
     local cols = select(2, row:gsub("|", "")) - 1
     local indent = row:match("^%s*")
-    vim.api.nvim_buf_set_lines(0, lnum, lnum, false, { indent .. "|" .. string.rep("   |", cols) })
-    next_l = lnum + 1
+    local new_lines = { indent .. "|" .. string.rep("   |", cols) }
+    local at = next_l - 1 -- below the current row, or below its separator
+    if at == lnum and not is_table_line(lnum - 1) then
+      table.insert(new_lines, 1, indent .. "|" .. string.rep("---|", cols))
+    end
+    vim.api.nvim_buf_set_lines(0, at, at, false, new_lines)
+    next_l = at + #new_lines
     vim.api.nvim_win_set_cursor(0, { next_l, 0 })
     realign()
   end
-  goto_cell_after(next_l, 0)
+  return next_l
+end
+
+local function next_cell()
+  realign()
+  local lnum, col = unpack(vim.api.nvim_win_get_cursor(0))
+  if goto_cell_after(lnum, col + 1) then
+    return
+  end
+  -- end of row: first cell of the next content row, or a fresh row
+  goto_cell_after(row_below(lnum), 0)
+end
+
+-- Enter: same column, one row down (a fresh row at the end of the table).
+local function next_row()
+  realign()
+  local lnum, col = unpack(vim.api.nvim_win_get_cursor(0))
+  local n = math.max(select(2, vim.fn.getline(lnum):sub(1, col):gsub("|", "")), 1)
+  local target = row_below(lnum)
+  local line, count = vim.fn.getline(target), 0
+  for i = 1, #line do
+    if line:sub(i, i) == "|" then
+      count = count + 1
+      if count == n then
+        goto_cell_after(target, i - 1)
+        return
+      end
+    end
+  end
+  goto_cell_after(target, 0)
 end
 
 local function prev_cell()
@@ -158,6 +189,30 @@ return {
     end,
   },
 
+  -- Images: <leader>p saves the clipboard image to img/ next to the file
+  -- and inserts ![](img/…). Asks for a file name (empty = timestamp).
+  {
+    "HakonHarnes/img-clip.nvim",
+    ft = { "markdown", "markdown.mdx" },
+    opts = {
+      default = {
+        dir_path = "img",
+        relative_to_current_file = true,
+        use_absolute_path = false,
+        prompt_for_file_name = true,
+        file_name = "%Y-%m-%d-%H%M%S",
+      },
+    },
+    keys = {
+      {
+        "<leader>p",
+        "<cmd>PasteImage<cr>",
+        desc = "Bild aus Zwischenablage einfügen",
+        ft = { "markdown", "markdown.mdx" },
+      },
+    },
+  },
+
   -- Buffer setup: prose wrapping, auto-aligned tables, Tab between cells.
   {
     "LazyVim/LazyVim",
@@ -196,6 +251,7 @@ return {
           end
           cell_map("<Tab>", next_cell, "<Tab>", "Table: next cell")
           cell_map("<S-Tab>", prev_cell, "<C-d>", "Table: previous cell")
+          cell_map("<CR>", next_row, "<CR>", "Table: next row, same column")
 
           -- gsc on a selection (or the current line): wrap the lines in a
           -- ``` code block, asks for the language. Content is not indented.
